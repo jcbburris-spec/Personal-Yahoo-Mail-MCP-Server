@@ -1,0 +1,22 @@
+[project]
+name = "personal-yahoo-mail-mcp-proxy"
+version = "0.1.0"
+description = "Fail-closed streaming ASGI reverse proxy for Personal Yahoo Mail MCP Server"
+requires-python = ">=3.12"
+dependencies = [
+    "httpx==0.29.0",
+    "starlette==1.10.0",
+    "uvicorn==0.55.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["."]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]

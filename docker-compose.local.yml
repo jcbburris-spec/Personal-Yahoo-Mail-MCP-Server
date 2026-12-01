@@ -1,0 +1,34 @@
+# Local Docker Compose test harness for Personal Yahoo Mail MCP Server.
+#
+# SECURITY NOTE:
+#   Keep your real .env file outside this repository at ~/.secrets/yahoo-mail-mcp/.env
+#   (or override the path with YAHOO_MCP_ENV_FILE).
+#   NEVER run bare `docker compose config` — always pass `--no-env-resolution`:
+#     docker compose -f docker-compose.local.yml config --no-env-resolution
+
+services:
+  yahoo-mail-mcp:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: yahoo-mail-mcp:local
+    container_name: yahoo-mail-mcp-local
+    env_file:
+      - ${YAHOO_MCP_ENV_FILE:-~/.secrets/yahoo-mail-mcp/.env}
+    environment:
+      PORT: "8080"
+    ports:
+      - "127.0.0.1:8080:8080"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=2)",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
