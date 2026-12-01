@@ -15,7 +15,10 @@ A security-hardened personal Yahoo Mail Model Context Protocol (MCP) server desi
   - Authenticated `/mcp` (`GET`, `POST`, `DELETE`) traffic streams to the internal loopback `mcp-email-server` bound strictly to `127.0.0.1:9557`.
   - Unauthenticated `GET /health` probes `127.0.0.1:9557` reachability (`200` `{"status": "ok"}` or `503` `{"status": "starting"}`).
   - *Alternative*: **Mode A (Tier 1)** uses `--no-allow-unauthenticated` + `gcloud run services proxy` without the Bearer proxy.
-- **Yahoo Mail Connectivity**: Yahoo 16-character **App Password** (requires 2-step verification) over IMAP implicit TLS (`imap.mail.yahoo.com:993`), avoiding Yahoo OAuth2 commercial access requirements.
+- **Yahoo Mail & AT&T Mail Connectivity**:
+  - Standard Yahoo accounts (`@yahoo.com`): `MCP_EMAIL_SERVER_IMAP_HOST=imap.mail.yahoo.com` (port `993`, implicit TLS/SSL) with a 16-character **Yahoo App Password** (requires 2-step verification).
+  - AT&T / Currently.com Yahoo-hosted accounts (`@att.net`, `@sbcglobal.net`, `@bellsouth.net`): `MCP_EMAIL_SERVER_IMAP_HOST=imap.mail.att.net` (port `993`, implicit TLS/SSL) with a 16-character **AT&T Secure Mail Key**.
+  - Avoids Yahoo OAuth2 commercial access requirements.
 - **Strictly Read-Only Default Posture**:
   - `MCP_EMAIL_SERVER_ALLOWED_MUTATIONS=""` and `MCP_EMAIL_SERVER_ALLOWED_RECIPIENTS=""`
   - `MCP_EMAIL_SERVER_ENABLE_ATTACHMENT_DOWNLOAD=false`, `MCP_EMAIL_SERVER_ENABLE_ATTACHMENT_CONTENT=false`, `MCP_EMAIL_SERVER_ENABLE_PGP_DECRYPTION=false`, `MCP_EMAIL_SERVER_ALLOW_PROTOCOL_COMMANDS=false`
@@ -25,13 +28,17 @@ A security-hardened personal Yahoo Mail Model Context Protocol (MCP) server desi
 
 ## Local Development & Testing
 
-1. Copy `.env.example` outside the repository to `~/.secrets/yahoo-mail-mcp/.env` and populate your Yahoo App Password and generated `MCP_BEARER_TOKENS` (`openssl rand -hex 32`).
+1. Copy `.env.example` outside the repository to `~/.secrets/yahoo-mail-mcp/.env` and populate your Yahoo App Password (or AT&T Secure Mail Key + `MCP_EMAIL_SERVER_IMAP_HOST=imap.mail.att.net`) and generated `MCP_BEARER_TOKENS` (`openssl rand -hex 32`).
 2. Run unit tests and lint:
    ```sh
    ruff check src tests
    pytest -v
    ```
-3. Build and run locally with Docker Compose:
+3. Run the Phase 3 local integration suite against Docker (Windows PowerShell):
+   ```powershell
+   ./scripts/test-local-yahoo.ps1
+   ```
+4. Or build and run locally with Docker Compose:
    ```sh
    docker compose -f docker-compose.local.yml config --no-env-resolution
    docker compose -f docker-compose.local.yml up --build
