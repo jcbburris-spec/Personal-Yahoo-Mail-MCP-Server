@@ -29,6 +29,7 @@ AGENT_NAME_RE = re.compile(r"^[a-zA-Z0-9._-]{1,64}$")
 MIN_TOKEN_LENGTH = 32
 DEFAULT_UPSTREAM_URL = "http://127.0.0.1:9557"
 DEFAULT_HEALTH_CHECK_TIMEOUT = 2.0
+DEFAULT_MAX_REQUEST_BODY_BYTES = 1_048_576
 
 HOP_BY_HOP_HEADERS = frozenset(
     {
@@ -152,6 +153,30 @@ def load_upstream_config(
     return base_url, parsed.hostname, port, timeout
 
 
+def load_max_request_body_bytes(max_request_body_bytes: int | None = None) -> int:
+    """Parse and validate MAX_REQUEST_BODY_BYTES as a positive integer."""
+    if max_request_body_bytes is None:
+        raw_value = os.environ.get("MAX_REQUEST_BODY_BYTES")
+        if raw_value is None:
+            return DEFAULT_MAX_REQUEST_BODY_BYTES
+        stripped = raw_value.strip()
+        if not stripped:
+            raise RuntimeError("MAX_REQUEST_BODY_BYTES must be a positive integer.")
+        try:
+            limit = int(stripped)
+        except ValueError:
+            raise RuntimeError("MAX_REQUEST_BODY_BYTES must be a positive integer.") from None
+    else:
+        if isinstance(max_request_body_bytes, bool) or not isinstance(max_request_body_bytes, int):
+            raise RuntimeError("MAX_REQUEST_BODY_BYTES must be a positive integer.")
+        limit = max_request_body_bytes
+
+    if limit <= 0:
+        raise RuntimeError("MAX_REQUEST_BODY_BYTES must be a positive integer.")
+
+    return limit
+
+
 def authenticate_request(
     request: Request,
     token_entries: tuple[tuple[str, bytes], ...],
@@ -245,6 +270,7 @@ def create_app(
     bearer_tokens: Mapping[str, str] | None = None,
     upstream_url: str | None = None,
     health_check_timeout: float | None = None,
+    max_request_body_bytes: int | None = None,
 ) -> Starlette:
     """Create and validate the fail-closed Starlette streaming proxy application."""
     token_entries = (
@@ -256,6 +282,7 @@ def create_app(
         upstream_url=upstream_url,
         health_check_timeout=health_check_timeout,
     )
+    max_body_bytes = load_max_request_body_bytes(max_request_body_bytes)
 
     @asynccontextmanager
     async def lifespan(starlette_app: Starlette) -> AsyncIterator[None]:
@@ -290,12 +317,37 @@ def create_app(
             )
             return JSONResponse({"error": "Forbidden"}, status_code=403)
 
+        def _payload_too_large() -> JSONResponse:
+            audit_logger.warning(
+                "mcp_request agent=%s method=%s path=%s status=413",
+                agent_name,
+                request.method,
+                request.url.path,
+            )
+            return JSONResponse({"error": "Payload Too Large"}, status_code=413)
+
+        for raw_cl in request.headers.getlist("content-length"):
+            try:
+                content_length = int(raw_cl.strip())
+            except ValueError:
+                continue
+            if content_length > max_body_bytes:
+                return _payload_too_large()
+
+        body_chunks: list[bytes] = []
+        total_bytes = 0
+        async for chunk in request.stream():
+            total_bytes += len(chunk)
+            if total_bytes > max_body_bytes:
+                return _payload_too_large()
+            body_chunks.append(chunk)
+        body = b"".join(body_chunks)
+
         client: httpx.AsyncClient = request.app.state.http_client
         target = request.url.path
         if request.url.query:
             target = f"{target}?{request.url.query}"
 
-        body = await request.body()
         req_headers = _filter_request_headers(request.headers)
         upstream_req = client.build_request(
             method=request.method,
@@ -362,10 +414,14 @@ def _create_default_app() -> Starlette:
         @asynccontextmanager
         async def _fail_closed_lifespan(_: Starlette) -> AsyncIterator[None]:
             load_bearer_tokens()
+            load_upstream_config()
+            load_max_request_body_bytes()
             yield
 
         async def _fail_closed_endpoint(_: Request) -> Response:
             load_bearer_tokens()
+            load_upstream_config()
+            load_max_request_body_bytes()
             raise RuntimeError("Proxy misconfigured.")
 
         return Starlette(

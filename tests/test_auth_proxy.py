@@ -4,23 +4,29 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import http.client
 import importlib
 import json
 import logging
 import socket
+import threading
+import time
 from collections.abc import AsyncIterator
 from contextlib import suppress
 
 import httpx
 import pytest
+import uvicorn
 from starlette.testclient import TestClient
 
 from src import auth_proxy
 from src.auth_proxy import (
+    DEFAULT_MAX_REQUEST_BODY_BYTES,
     _ClosingStreamingResponse,
     _SecretScrubFilter,
     create_app,
     load_bearer_tokens,
+    load_max_request_body_bytes,
     load_upstream_config,
 )
 
@@ -70,6 +76,7 @@ def _make_mock_app(
     tokens: dict[str, str] | None = None,
     monkeypatch: pytest.MonkeyPatch,
     upstream_url: str = "http://127.0.0.1:9557",
+    max_request_body_bytes: int | None = None,
 ):
     """Create proxy app whose lifespan AsyncClient uses an httpx.MockTransport."""
     transport = httpx.MockTransport(handler)
@@ -84,6 +91,7 @@ def _make_mock_app(
         bearer_tokens=tokens or {"agent_alpha": TOKEN_ALPHA, "agent_beta": TOKEN_BETA},
         upstream_url=upstream_url,
         health_check_timeout=0.5,
+        max_request_body_bytes=max_request_body_bytes,
     )
 
 
@@ -209,6 +217,44 @@ class TestStartupFailClosedConfig:
         monkeypatch.setenv("HEALTH_CHECK_TIMEOUT", bad_timeout)
         with pytest.raises(RuntimeError, match="HEALTH_CHECK_TIMEOUT"):
             load_upstream_config()
+
+    def test_default_max_request_body_bytes(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv("MAX_REQUEST_BODY_BYTES", raising=False)
+        assert load_max_request_body_bytes() == DEFAULT_MAX_REQUEST_BODY_BYTES == 1_048_576
+
+    def test_valid_max_request_body_bytes(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("MAX_REQUEST_BODY_BYTES", " 2048 ")
+        assert load_max_request_body_bytes() == 2048
+        assert load_max_request_body_bytes(512) == 512
+
+    @pytest.mark.parametrize("bad_limit", ["", "   ", "0", "-1", "-100", "1.5", "abc", "true"])
+    def test_invalid_max_request_body_bytes_env_rejected(
+        self, monkeypatch: pytest.MonkeyPatch, bad_limit: str
+    ) -> None:
+        monkeypatch.setenv("MAX_REQUEST_BODY_BYTES", bad_limit)
+        with pytest.raises(RuntimeError, match="MAX_REQUEST_BODY_BYTES"):
+            load_max_request_body_bytes()
+        with pytest.raises(RuntimeError, match="MAX_REQUEST_BODY_BYTES"):
+            create_app(bearer_tokens={"agent_alpha": TOKEN_ALPHA})
+
+    @pytest.mark.parametrize("bad_limit", [0, -1, True, False])
+    def test_invalid_max_request_body_bytes_arg_rejected(self, bad_limit: int) -> None:
+        with pytest.raises(RuntimeError, match="MAX_REQUEST_BODY_BYTES"):
+            load_max_request_body_bytes(bad_limit)
+        with pytest.raises(RuntimeError, match="MAX_REQUEST_BODY_BYTES"):
+            create_app(
+                bearer_tokens={"agent_alpha": TOKEN_ALPHA},
+                max_request_body_bytes=bad_limit,
+            )
+
+    def test_module_level_app_fails_closed_when_max_body_bytes_invalid(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("MCP_BEARER_TOKENS", json.dumps({"agent_alpha": TOKEN_ALPHA}))
+        monkeypatch.setenv("MAX_REQUEST_BODY_BYTES", "not-an-int")
+        reloaded = importlib.reload(auth_proxy)
+        with pytest.raises(RuntimeError, match="MAX_REQUEST_BODY_BYTES"), TestClient(reloaded.app):
+            pass
 
 
 class TestHealthEndpoint:
@@ -709,3 +755,369 @@ class TestUpstreamStreamingProxy:
                 await server.wait_closed()
 
         asyncio.run(_run())
+
+
+class TestRequestBodySizeLimit:
+    """Verify configurable MAX_REQUEST_BODY_BYTES enforcement in proxy_mcp."""
+
+    def test_body_at_exact_limit_succeeds(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        received_body = b""
+
+        def _handler(request: httpx.Request) -> httpx.Response:
+            nonlocal received_body
+            received_body = request.content
+            return _async_json_response(200, {"size": len(request.content)})
+
+        app = _make_mock_app(_handler, monkeypatch=monkeypatch, max_request_body_bytes=64)
+        payload = b"A" * 64
+        with TestClient(app) as client:
+            resp = client.post(
+                "/mcp",
+                headers={"Authorization": f"Bearer {TOKEN_ALPHA}"},
+                content=payload,
+            )
+
+        assert resp.status_code == 200
+        assert resp.json() == {"size": 64}
+        assert received_body == payload
+
+    def test_oversized_content_length_returns_413_without_reading_body(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        upstream_called = False
+
+        def _handler(_: httpx.Request) -> httpx.Response:
+            nonlocal upstream_called
+            upstream_called = True
+            return _async_json_response(200, {"ok": True})
+
+        app = _make_mock_app(_handler, monkeypatch=monkeypatch, max_request_body_bytes=64)
+
+        async def _run() -> tuple[int, bytes, int]:
+            receive_calls = 0
+            status_code = 0
+            response_body = bytearray()
+
+            async def _receive() -> dict:
+                nonlocal receive_calls
+                receive_calls += 1
+                return {"type": "http.request", "body": b"A" * 128, "more_body": False}
+
+            async def _send(message: dict) -> None:
+                nonlocal status_code
+                if message["type"] == "http.response.start":
+                    status_code = message["status"]
+                elif message["type"] == "http.response.body":
+                    response_body.extend(message.get("body", b""))
+
+            scope = {
+                "type": "http",
+                "asgi": {"version": "3.0"},
+                "http_version": "1.1",
+                "method": "POST",
+                "scheme": "http",
+                "path": "/mcp",
+                "raw_path": b"/mcp",
+                "query_string": b"",
+                "headers": [
+                    (b"authorization", f"Bearer {TOKEN_ALPHA}".encode()),
+                    (b"content-length", b"128"),
+                ],
+                "client": ("127.0.0.1", 12345),
+                "server": ("127.0.0.1", 8080),
+            }
+
+            async with app.router.lifespan_context(app):
+                await app(scope, _receive, _send)
+
+            return status_code, bytes(response_body), receive_calls
+
+        with caplog.at_level(logging.INFO, logger="auth_proxy.audit"):
+            status_code, body, receive_calls = asyncio.run(_run())
+
+        assert status_code == 413
+        assert json.loads(body) == {"error": "Payload Too Large"}
+        assert receive_calls == 0
+        assert not upstream_called
+        log_text = "\n".join(rec.getMessage() for rec in caplog.records)
+        assert "agent=agent_alpha" in log_text
+        assert "method=POST" in log_text
+        assert "path=/mcp" in log_text
+        assert "status=413" in log_text
+        assert TOKEN_ALPHA not in log_text
+
+    def test_oversized_chunked_stream_returns_413_and_aborts_early(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        upstream_called = False
+
+        def _handler(_: httpx.Request) -> httpx.Response:
+            nonlocal upstream_called
+            upstream_called = True
+            return _async_json_response(200, {"ok": True})
+
+        app = _make_mock_app(_handler, monkeypatch=monkeypatch, max_request_body_bytes=64)
+
+        async def _run() -> tuple[int, bytes, int]:
+            chunks = [b"A" * 30, b"B" * 30, b"C" * 30, b"D" * 30]
+            receive_calls = 0
+            status_code = 0
+            response_body = bytearray()
+
+            async def _receive() -> dict:
+                nonlocal receive_calls
+                idx = receive_calls
+                receive_calls += 1
+                if idx < len(chunks):
+                    return {
+                        "type": "http.request",
+                        "body": chunks[idx],
+                        "more_body": idx < len(chunks) - 1,
+                    }
+                return {"type": "http.request", "body": b"", "more_body": False}
+
+            async def _send(message: dict) -> None:
+                nonlocal status_code
+                if message["type"] == "http.response.start":
+                    status_code = message["status"]
+                elif message["type"] == "http.response.body":
+                    response_body.extend(message.get("body", b""))
+
+            scope = {
+                "type": "http",
+                "asgi": {"version": "3.0"},
+                "http_version": "1.1",
+                "method": "POST",
+                "scheme": "http",
+                "path": "/mcp",
+                "raw_path": b"/mcp",
+                "query_string": b"",
+                "headers": [
+                    (b"authorization", f"Bearer {TOKEN_ALPHA}".encode()),
+                    (b"transfer-encoding", b"chunked"),
+                ],
+                "client": ("127.0.0.1", 12345),
+                "server": ("127.0.0.1", 8080),
+            }
+
+            async with app.router.lifespan_context(app):
+                await app(scope, _receive, _send)
+
+            return status_code, bytes(response_body), receive_calls
+
+        with caplog.at_level(logging.INFO, logger="auth_proxy.audit"):
+            status_code, body, receive_calls = asyncio.run(_run())
+
+        assert status_code == 413
+        assert json.loads(body) == {"error": "Payload Too Large"}
+        # Aborts immediately on the 3rd chunk (90 > 64) without reading the 4th chunk.
+        assert receive_calls == 3
+        assert not upstream_called
+        assert any(
+            "agent=agent_alpha" in r.message
+            and "method=POST" in r.message
+            and "path=/mcp" in r.message
+            and "status=413" in r.message
+            for r in caplog.records
+        )
+
+    def test_spoofed_small_content_length_still_bounded_by_stream(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        upstream_called = False
+
+        def _handler(_: httpx.Request) -> httpx.Response:
+            nonlocal upstream_called
+            upstream_called = True
+            return _async_json_response(200, {"ok": True})
+
+        app = _make_mock_app(_handler, monkeypatch=monkeypatch, max_request_body_bytes=64)
+
+        async def _run() -> tuple[int, bytes]:
+            sent = False
+            status_code = 0
+            response_body = bytearray()
+
+            async def _receive() -> dict:
+                nonlocal sent
+                if not sent:
+                    sent = True
+                    return {"type": "http.request", "body": b"X" * 100, "more_body": False}
+                await asyncio.Event().wait()
+                return {"type": "http.disconnect"}
+
+            async def _send(message: dict) -> None:
+                nonlocal status_code
+                if message["type"] == "http.response.start":
+                    status_code = message["status"]
+                elif message["type"] == "http.response.body":
+                    response_body.extend(message.get("body", b""))
+
+            scope = {
+                "type": "http",
+                "asgi": {"version": "3.0"},
+                "http_version": "1.1",
+                "method": "POST",
+                "scheme": "http",
+                "path": "/mcp",
+                "raw_path": b"/mcp",
+                "query_string": b"",
+                "headers": [
+                    (b"authorization", f"Bearer {TOKEN_ALPHA}".encode()),
+                    (b"content-length", b"10"),
+                ],
+                "client": ("127.0.0.1", 12345),
+                "server": ("127.0.0.1", 8080),
+            }
+
+            async with app.router.lifespan_context(app):
+                await app(scope, _receive, _send)
+
+            return status_code, bytes(response_body)
+
+        status_code, body = asyncio.run(_run())
+        assert status_code == 413
+        assert json.loads(body) == {"error": "Payload Too Large"}
+        assert not upstream_called
+
+    @pytest.mark.parametrize(
+        ("payload_size", "expected_status"),
+        [
+            (32, 200),
+            (80, 413),
+        ],
+    )
+    def test_malformed_content_length_falls_back_to_stream_counting(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        payload_size: int,
+        expected_status: int,
+    ) -> None:
+        upstream_called = False
+
+        def _handler(request: httpx.Request) -> httpx.Response:
+            nonlocal upstream_called
+            upstream_called = True
+            return _async_json_response(200, {"size": len(request.content)})
+
+        app = _make_mock_app(_handler, monkeypatch=monkeypatch, max_request_body_bytes=64)
+
+        async def _run() -> tuple[int, bytes]:
+            sent = False
+            status_code = 0
+            response_body = bytearray()
+
+            async def _receive() -> dict:
+                nonlocal sent
+                if not sent:
+                    sent = True
+                    return {
+                        "type": "http.request",
+                        "body": b"M" * payload_size,
+                        "more_body": False,
+                    }
+                await asyncio.Event().wait()
+                return {"type": "http.disconnect"}
+
+            async def _send(message: dict) -> None:
+                nonlocal status_code
+                if message["type"] == "http.response.start":
+                    status_code = message["status"]
+                elif message["type"] == "http.response.body":
+                    response_body.extend(message.get("body", b""))
+
+            scope = {
+                "type": "http",
+                "asgi": {"version": "3.0"},
+                "http_version": "1.1",
+                "method": "POST",
+                "scheme": "http",
+                "path": "/mcp",
+                "raw_path": b"/mcp",
+                "query_string": b"",
+                "headers": [
+                    (b"authorization", f"Bearer {TOKEN_ALPHA}".encode()),
+                    (b"content-length", b"not-a-number"),
+                ],
+                "client": ("127.0.0.1", 12345),
+                "server": ("127.0.0.1", 8080),
+            }
+
+            async with app.router.lifespan_context(app):
+                await app(scope, _receive, _send)
+
+            return status_code, bytes(response_body)
+
+        status_code, body = asyncio.run(_run())
+        assert status_code == expected_status
+        if expected_status == 200:
+            assert json.loads(body) == {"size": payload_size}
+            assert upstream_called
+        else:
+            assert json.loads(body) == {"error": "Payload Too Large"}
+            assert not upstream_called
+
+    def test_live_uvicorn_oversized_content_length_and_chunked_return_413(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Verify oversized Content-Length and Transfer-Encoding: chunked against live Uvicorn."""
+        app = _make_mock_app(
+            lambda _: _async_json_response(200, {"ok": True}),
+            monkeypatch=monkeypatch,
+            max_request_body_bytes=65_536,
+        )
+        port = _free_tcp_port()
+        config = uvicorn.Config(
+            app,
+            host="127.0.0.1",
+            port=port,
+            log_level="error",
+            access_log=False,
+        )
+        server = uvicorn.Server(config)
+        thread = threading.Thread(target=server.run, daemon=True)
+        thread.start()
+
+        try:
+            deadline = time.monotonic() + 5.0
+            while not server.started and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert server.started
+
+            # 1) Oversized Content-Length request (> limit) -> expect HTTP 413
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                with suppress(BrokenPipeError, ConnectionResetError):
+                    conn.request(
+                        "POST",
+                        "/mcp",
+                        body=b"A" * (256 * 1024),
+                        headers={"Authorization": f"Bearer {TOKEN_ALPHA}"},
+                    )
+                resp = conn.getresponse()
+                assert resp.status == 413
+                assert json.loads(resp.read()) == {"error": "Payload Too Large"}
+            finally:
+                conn.close()
+
+            # 2) Oversized Transfer-Encoding: chunked request (no Content-Length) -> expect HTTP 413
+            conn2 = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                conn2.putrequest("POST", "/mcp")
+                conn2.putheader("Authorization", f"Bearer {TOKEN_ALPHA}")
+                conn2.putheader("Transfer-Encoding", "chunked")
+                conn2.endheaders()
+                chunk = b"B" * 16_384
+                encoded_chunk = f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n"
+                with suppress(BrokenPipeError, ConnectionResetError):
+                    for _ in range(8):
+                        conn2.send(encoded_chunk)
+                    conn2.send(b"0\r\n\r\n")
+                resp2 = conn2.getresponse()
+                assert resp2.status == 413
+                assert json.loads(resp2.read()) == {"error": "Payload Too Large"}
+            finally:
+                conn2.close()
+        finally:
+            server.should_exit = True
+            thread.join(timeout=5.0)
