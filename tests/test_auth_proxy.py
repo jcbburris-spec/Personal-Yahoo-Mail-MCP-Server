@@ -8,6 +8,7 @@ import importlib
 import json
 import logging
 import socket
+import time
 from collections.abc import AsyncIterator
 from contextlib import suppress
 
@@ -654,6 +655,179 @@ class TestUpstreamStreamingProxy:
             "agent=agent_alpha" in r.message and "status=502" in r.message
             for r in caplog.records
         )
+
+    def test_upstream_client_uses_bounded_timeouts_with_infinite_read(self) -> None:
+        app = create_app(
+            bearer_tokens={"agent_alpha": TOKEN_ALPHA},
+            upstream_url="http://127.0.0.1:9557",
+            health_check_timeout=0.5,
+        )
+
+        async def _run() -> None:
+            async with app.router.lifespan_context(app):
+                timeout = app.state.http_client.timeout
+                assert timeout == httpx.Timeout(connect=10.0, write=10.0, pool=5.0, read=None)
+                assert timeout.connect == 10.0
+                assert timeout.write == 10.0
+                assert timeout.pool == 5.0
+                assert timeout.read is None
+
+        asyncio.run(_run())
+
+    def test_upstream_pool_timeout_returns_503_and_logs_warning(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        def _handler(request: httpx.Request) -> httpx.Response:
+            raise httpx.PoolTimeout("connection pool exhausted", request=request)
+
+        app = _make_mock_app(_handler, monkeypatch=monkeypatch)
+        with caplog.at_level(logging.INFO, logger="auth_proxy.audit"), TestClient(app) as client:
+            resp = client.post(
+                "/mcp",
+                headers={"Authorization": f"Bearer {TOKEN_ALPHA}"},
+                json={"jsonrpc": "2.0", "id": 1},
+            )
+
+        assert resp.status_code == 503
+        assert resp.json() == {"error": "Upstream connection pool exhausted"}
+        assert "Traceback" not in resp.text
+        assert TOKEN_ALPHA not in resp.text
+        assert any(
+            r.levelno == logging.WARNING
+            and "agent=agent_alpha" in r.message
+            and "method=POST" in r.message
+            and "path=/mcp" in r.message
+            and "status=503" in r.message
+            for r in caplog.records
+        )
+
+    def test_pool_saturation_fails_fast_with_503_while_health_stays_200(self) -> None:
+        """Verify 100 SSE streams cause subsequent requests to fail with 503 within pool timeout."""
+
+        async def _run() -> None:
+            release_upstream = asyncio.Event()
+
+            async def _upstream_sse(
+                reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+            ) -> None:
+                try:
+                    await reader.readuntil(b"\r\n\r\n")
+                    writer.write(
+                        b"HTTP/1.1 200 OK\r\n"
+                        b"Content-Type: text/event-stream\r\n"
+                        b"Transfer-Encoding: chunked\r\n"
+                        b"\r\n"
+                        b"c\r\n"
+                        b"data: open\n\n\r\n"
+                    )
+                    await writer.drain()
+                    await release_upstream.wait()
+                except (ConnectionError, asyncio.IncompleteReadError):
+                    pass
+                finally:
+                    writer.close()
+                    with suppress(Exception):
+                        await writer.wait_closed()
+
+            server = await asyncio.start_server(_upstream_sse, host="127.0.0.1", port=0)
+            port = server.sockets[0].getsockname()[1]
+            disconnect_streams = asyncio.Event()
+            stream_tasks: list[asyncio.Task[None]] = []
+            try:
+                app = create_app(
+                    bearer_tokens={"agent_alpha": TOKEN_ALPHA, "agent_beta": TOKEN_BETA},
+                    upstream_url=f"http://127.0.0.1:{port}",
+                    health_check_timeout=1.0,
+                )
+                async with app.router.lifespan_context(app):
+                    ready_events: list[asyncio.Event] = []
+
+                    for _ in range(100):
+                        chunk_received = asyncio.Event()
+                        ready_events.append(chunk_received)
+
+                        async def _make_stream(
+                            evt: asyncio.Event = chunk_received,
+                        ) -> None:
+                            sent_req = False
+
+                            async def _receive() -> dict[str, object]:
+                                nonlocal sent_req
+                                if not sent_req:
+                                    sent_req = True
+                                    return {
+                                        "type": "http.request",
+                                        "body": b"",
+                                        "more_body": False,
+                                    }
+                                await disconnect_streams.wait()
+                                return {"type": "http.disconnect"}
+
+                            async def _send(message: dict[str, object]) -> None:
+                                if (
+                                    message.get("type") == "http.response.body"
+                                    and message.get("body")
+                                ):
+                                    evt.set()
+
+                            scope = {
+                                "type": "http",
+                                "asgi": {"version": "3.0"},
+                                "http_version": "1.1",
+                                "method": "GET",
+                                "scheme": "http",
+                                "path": "/mcp",
+                                "raw_path": b"/mcp",
+                                "query_string": b"",
+                                "headers": [
+                                    (b"authorization", f"Bearer {TOKEN_ALPHA}".encode()),
+                                ],
+                                "client": ("127.0.0.1", 12345),
+                                "server": ("127.0.0.1", 8080),
+                            }
+                            await app(scope, _receive, _send)
+
+                        stream_tasks.append(asyncio.create_task(_make_stream()))
+
+                    await asyncio.wait_for(
+                        asyncio.gather(*(evt.wait() for evt in ready_events)),
+                        timeout=5.0,
+                    )
+
+                    transport = httpx.ASGITransport(app=app)
+                    async with httpx.AsyncClient(
+                        transport=transport, base_url="http://testserver"
+                    ) as client:
+                        health_resp = await client.get("/health")
+                        assert health_resp.status_code == 200
+                        assert health_resp.json() == {"status": "ok"}
+
+                        start = time.monotonic()
+                        mcp_resp = await asyncio.wait_for(
+                            client.post(
+                                "/mcp",
+                                headers={"Authorization": f"Bearer {TOKEN_BETA}"},
+                                json={"jsonrpc": "2.0", "id": 1},
+                            ),
+                            timeout=10.0,
+                        )
+                        elapsed = time.monotonic() - start
+
+                        assert mcp_resp.status_code == 503
+                        assert mcp_resp.json() == {"error": "Upstream connection pool exhausted"}
+                        assert elapsed < 8.0
+            finally:
+                disconnect_streams.set()
+                release_upstream.set()
+                if stream_tasks:
+                    await asyncio.wait_for(
+                        asyncio.gather(*stream_tasks, return_exceptions=True),
+                        timeout=5.0,
+                    )
+                server.close()
+                await server.wait_closed()
+
+        asyncio.run(_run())
 
     def test_end_to_end_real_loopback_tcp_streaming(self) -> None:
         """Verify real TCP wire streaming against an ephemeral local HTTP/1.1 server."""

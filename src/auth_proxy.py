@@ -29,6 +29,9 @@ AGENT_NAME_RE = re.compile(r"^[a-zA-Z0-9._-]{1,64}$")
 MIN_TOKEN_LENGTH = 32
 DEFAULT_UPSTREAM_URL = "http://127.0.0.1:9557"
 DEFAULT_HEALTH_CHECK_TIMEOUT = 2.0
+DEFAULT_UPSTREAM_CONNECT_TIMEOUT = 10.0
+DEFAULT_UPSTREAM_WRITE_TIMEOUT = 10.0
+DEFAULT_UPSTREAM_POOL_TIMEOUT = 5.0
 
 HOP_BY_HOP_HEADERS = frozenset(
     {
@@ -259,7 +262,13 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(starlette_app: Starlette) -> AsyncIterator[None]:
-        async with httpx.AsyncClient(base_url=base_url, timeout=None) as client:
+        upstream_timeout = httpx.Timeout(
+            connect=DEFAULT_UPSTREAM_CONNECT_TIMEOUT,
+            write=DEFAULT_UPSTREAM_WRITE_TIMEOUT,
+            pool=DEFAULT_UPSTREAM_POOL_TIMEOUT,
+            read=None,
+        )
+        async with httpx.AsyncClient(base_url=base_url, timeout=upstream_timeout) as client:
             starlette_app.state.http_client = client
             yield
 
@@ -306,6 +315,17 @@ def create_app(
 
         try:
             upstream_resp = await client.send(upstream_req, stream=True)
+        except httpx.PoolTimeout:
+            audit_logger.warning(
+                "mcp_request agent=%s method=%s path=%s status=503 reason=pool_timeout",
+                agent_name,
+                request.method,
+                request.url.path,
+            )
+            return JSONResponse(
+                {"error": "Upstream connection pool exhausted"},
+                status_code=503,
+            )
         except httpx.RequestError:
             audit_logger.warning(
                 "mcp_request agent=%s method=%s path=%s status=502",
