@@ -21,6 +21,7 @@ from src.auth_proxy import (
     _SecretScrubFilter,
     create_app,
     load_bearer_tokens,
+    load_health_cache_ttl,
     load_upstream_config,
 )
 
@@ -210,6 +211,21 @@ class TestStartupFailClosedConfig:
         with pytest.raises(RuntimeError, match="HEALTH_CHECK_TIMEOUT"):
             load_upstream_config()
 
+    @pytest.mark.parametrize("bad_ttl", ["-0.1", "-1", "nan", "inf", "abc"])
+    def test_invalid_health_cache_ttl_rejected(
+        self, monkeypatch: pytest.MonkeyPatch, bad_ttl: str
+    ) -> None:
+        monkeypatch.setenv("HEALTH_CACHE_TTL", bad_ttl)
+        with pytest.raises(RuntimeError, match="HEALTH_CACHE_TTL"):
+            load_health_cache_ttl()
+
+    @pytest.mark.parametrize(("raw_ttl", "expected"), [("0", 0.0), ("0.5", 0.5), ("1.0", 1.0)])
+    def test_valid_health_cache_ttl_accepted(
+        self, monkeypatch: pytest.MonkeyPatch, raw_ttl: str, expected: float
+    ) -> None:
+        monkeypatch.setenv("HEALTH_CACHE_TTL", raw_ttl)
+        assert load_health_cache_ttl() == expected
+
 
 class TestHealthEndpoint:
     """Verify GET /health unauthenticated readiness checks."""
@@ -268,6 +284,232 @@ class TestHealthEndpoint:
             resp = client.get("/health")
             assert resp.status_code == 503
             assert resp.json() == {"status": "starting"}
+
+    def test_health_coalesces_20_concurrent_requests_to_single_tcp_connection(self) -> None:
+        async def _run() -> None:
+            total_conns = 0
+
+            async def _on_connect(
+                _reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+            ) -> None:
+                nonlocal total_conns
+                total_conns += 1
+                writer.close()
+                with suppress(Exception):
+                    await writer.wait_closed()
+
+            server = await asyncio.start_server(_on_connect, host="127.0.0.1", port=0)
+            port = server.sockets[0].getsockname()[1]
+            try:
+                app = create_app(
+                    bearer_tokens={"agent_alpha": TOKEN_ALPHA},
+                    upstream_url=f"http://127.0.0.1:{port}",
+                    health_check_timeout=1.0,
+                    health_cache_ttl=1.0,
+                )
+                async with app.router.lifespan_context(app):
+                    transport = httpx.ASGITransport(app=app)
+                    async with httpx.AsyncClient(
+                        transport=transport, base_url="http://testserver"
+                    ) as client:
+                        responses = await asyncio.gather(
+                            *(client.get("/health") for _ in range(20))
+                        )
+                        assert len(responses) == 20
+                        assert all(r.status_code == 200 for r in responses)
+                        assert all(r.json() == {"status": "ok"} for r in responses)
+                        assert total_conns == 1
+            finally:
+                server.close()
+                await server.wait_closed()
+
+        asyncio.run(_run())
+
+    def test_health_cache_expires_after_ttl(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        now = 100.0
+        probe_calls = 0
+
+        monkeypatch.setattr(auth_proxy.time, "monotonic", lambda: now)
+
+        async def _fake_probe(host: str, port: int, timeout: float) -> bool:
+            nonlocal probe_calls
+            probe_calls += 1
+            return True
+
+        monkeypatch.setattr(auth_proxy, "check_upstream_tcp", _fake_probe)
+
+        app = create_app(
+            bearer_tokens={"agent_alpha": TOKEN_ALPHA},
+            upstream_url="http://127.0.0.1:9557",
+            health_check_timeout=0.5,
+            health_cache_ttl=1.0,
+        )
+        with TestClient(app) as client:
+            assert client.get("/health").status_code == 200
+            assert probe_calls == 1
+
+            # Still within TTL: served from cache without another probe.
+            now = 100.9
+            assert client.get("/health").status_code == 200
+            assert probe_calls == 1
+
+            # Past TTL: triggers a fresh upstream probe.
+            now = 101.0
+            assert client.get("/health").status_code == 200
+            assert probe_calls == 2
+
+    def test_health_transitions_from_503_to_200_after_cache_expires(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        now = 200.0
+        upstream_ready = False
+        probe_calls = 0
+
+        monkeypatch.setattr(auth_proxy.time, "monotonic", lambda: now)
+
+        async def _fake_probe(host: str, port: int, timeout: float) -> bool:
+            nonlocal probe_calls
+            probe_calls += 1
+            return upstream_ready
+
+        monkeypatch.setattr(auth_proxy, "check_upstream_tcp", _fake_probe)
+
+        app = create_app(
+            bearer_tokens={"agent_alpha": TOKEN_ALPHA},
+            upstream_url="http://127.0.0.1:9557",
+            health_check_timeout=0.5,
+            health_cache_ttl=0.5,
+        )
+        with TestClient(app) as client:
+            r1 = client.get("/health")
+            assert r1.status_code == 503
+            assert r1.json() == {"status": "starting"}
+            assert probe_calls == 1
+
+            # Upstream becomes ready, but cached 503 is still valid before TTL expiry.
+            upstream_ready = True
+            now = 200.25
+            r2 = client.get("/health")
+            assert r2.status_code == 503
+            assert probe_calls == 1
+
+            # Once TTL expires, proxy re-probes and transitions to 200.
+            now = 200.5
+            r3 = client.get("/health")
+            assert r3.status_code == 200
+            assert r3.json() == {"status": "ok"}
+            assert probe_calls == 2
+
+    def test_health_caller_cancellation_does_not_cancel_shared_probe(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        async def _run() -> None:
+            probe_started = asyncio.Event()
+            release_probe = asyncio.Event()
+            probe_calls = 0
+
+            async def _slow_probe(host: str, port: int, timeout: float) -> bool:
+                nonlocal probe_calls
+                probe_calls += 1
+                probe_started.set()
+                await release_probe.wait()
+                return True
+
+            monkeypatch.setattr(auth_proxy, "check_upstream_tcp", _slow_probe)
+            app = create_app(
+                bearer_tokens={"agent_alpha": TOKEN_ALPHA},
+                upstream_url="http://127.0.0.1:9557",
+                health_check_timeout=1.0,
+                health_cache_ttl=1.0,
+            )
+            async with app.router.lifespan_context(app):
+                transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(
+                    transport=transport, base_url="http://testserver"
+                ) as client:
+                    req1 = asyncio.create_task(client.get("/health"))
+                    await asyncio.wait_for(probe_started.wait(), timeout=2.0)
+                    req2 = asyncio.create_task(client.get("/health"))
+                    await asyncio.sleep(0)
+
+                    # Cancel the first caller while the shared probe is still in flight.
+                    req1.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await req1
+
+                    release_probe.set()
+                    resp2 = await asyncio.wait_for(req2, timeout=2.0)
+                    assert resp2.status_code == 200
+                    assert resp2.json() == {"status": "ok"}
+                    assert probe_calls == 1
+
+        asyncio.run(_run())
+
+    def test_health_unexpected_probe_error_clears_inflight_state(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        calls = 0
+
+        async def _flaky_probe(host: str, port: int, timeout: float) -> bool:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise RuntimeError("unexpected probe error")
+            return True
+
+        monkeypatch.setattr(auth_proxy, "check_upstream_tcp", _flaky_probe)
+        app = create_app(
+            bearer_tokens={"agent_alpha": TOKEN_ALPHA},
+            upstream_url="http://127.0.0.1:9557",
+            health_check_timeout=0.5,
+            health_cache_ttl=1.0,
+        )
+        with TestClient(app, raise_server_exceptions=False) as client:
+            r1 = client.get("/health")
+            assert r1.status_code == 500
+
+            r2 = client.get("/health")
+            assert r2.status_code == 200
+            assert r2.json() == {"status": "ok"}
+            assert calls == 2
+
+    def test_health_lifespan_shutdown_cancels_inflight_probe(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        async def _run() -> None:
+            probe_started = asyncio.Event()
+            probe_cancelled = asyncio.Event()
+
+            async def _hanging_probe(host: str, port: int, timeout: float) -> bool:
+                probe_started.set()
+                try:
+                    await asyncio.sleep(10.0)
+                except asyncio.CancelledError:
+                    probe_cancelled.set()
+                    raise
+                return True
+
+            monkeypatch.setattr(auth_proxy, "check_upstream_tcp", _hanging_probe)
+            app = create_app(
+                bearer_tokens={"agent_alpha": TOKEN_ALPHA},
+                upstream_url="http://127.0.0.1:9557",
+                health_check_timeout=10.0,
+                health_cache_ttl=1.0,
+            )
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://testserver"
+            ) as client:
+                async with app.router.lifespan_context(app):
+                    req = asyncio.create_task(client.get("/health"))
+                    await asyncio.wait_for(probe_started.wait(), timeout=2.0)
+                    req.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await req
+
+                assert probe_cancelled.is_set()
+
+        asyncio.run(_run())
 
 
 class TestBearerAuthenticationAndAuditLogging:

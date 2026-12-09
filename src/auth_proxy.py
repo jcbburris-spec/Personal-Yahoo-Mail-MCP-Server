@@ -11,6 +11,7 @@ import logging
 import math
 import os
 import re
+import time
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from typing import Any
@@ -29,6 +30,7 @@ AGENT_NAME_RE = re.compile(r"^[a-zA-Z0-9._-]{1,64}$")
 MIN_TOKEN_LENGTH = 32
 DEFAULT_UPSTREAM_URL = "http://127.0.0.1:9557"
 DEFAULT_HEALTH_CHECK_TIMEOUT = 2.0
+DEFAULT_HEALTH_CACHE_TTL = 1.0
 
 HOP_BY_HOP_HEADERS = frozenset(
     {
@@ -152,6 +154,23 @@ def load_upstream_config(
     return base_url, parsed.hostname, port, timeout
 
 
+def load_health_cache_ttl(health_cache_ttl: float | None = None) -> float:
+    """Validate and return the health check readiness cache TTL in seconds."""
+    if health_cache_ttl is None:
+        raw_ttl = os.environ.get("HEALTH_CACHE_TTL", str(DEFAULT_HEALTH_CACHE_TTL))
+        try:
+            ttl = float(raw_ttl)
+        except ValueError:
+            raise RuntimeError("HEALTH_CACHE_TTL must be a non-negative finite number.") from None
+    else:
+        ttl = float(health_cache_ttl)
+
+    if not math.isfinite(ttl) or ttl < 0:
+        raise RuntimeError("HEALTH_CACHE_TTL must be a non-negative finite number.")
+
+    return ttl
+
+
 def authenticate_request(
     request: Request,
     token_entries: tuple[tuple[str, bytes], ...],
@@ -241,10 +260,17 @@ class _ClosingStreamingResponse(StreamingResponse):
             await self._upstream_resp.aclose()
 
 
+def _consume_task_exception(task: asyncio.Task[bool]) -> None:
+    """Retrieve task exception if all shielded callers disconnected before failure."""
+    if not task.cancelled():
+        task.exception()
+
+
 def create_app(
     bearer_tokens: Mapping[str, str] | None = None,
     upstream_url: str | None = None,
     health_check_timeout: float | None = None,
+    health_cache_ttl: float | None = None,
 ) -> Starlette:
     """Create and validate the fail-closed Starlette streaming proxy application."""
     token_entries = (
@@ -256,15 +282,45 @@ def create_app(
         upstream_url=upstream_url,
         health_check_timeout=health_check_timeout,
     )
+    cache_ttl = load_health_cache_ttl(health_cache_ttl=health_cache_ttl)
+
+    cached_ready: bool | None = None
+    cached_expires_at = 0.0
+    inflight_probe: asyncio.Task[bool] | None = None
+
+    async def _run_probe() -> bool:
+        nonlocal cached_ready, cached_expires_at, inflight_probe
+        try:
+            is_ready = await check_upstream_tcp(upstream_host, upstream_port, check_timeout)
+            if cache_ttl > 0:
+                cached_ready = is_ready
+                cached_expires_at = time.monotonic() + cache_ttl
+            return is_ready
+        finally:
+            if inflight_probe is asyncio.current_task():
+                inflight_probe = None
 
     @asynccontextmanager
     async def lifespan(starlette_app: Starlette) -> AsyncIterator[None]:
         async with httpx.AsyncClient(base_url=base_url, timeout=None) as client:
             starlette_app.state.http_client = client
-            yield
+            try:
+                yield
+            finally:
+                if inflight_probe is not None and not inflight_probe.done():
+                    inflight_probe.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await inflight_probe
 
     async def health(_: Request) -> JSONResponse:
-        is_ready = await check_upstream_tcp(upstream_host, upstream_port, check_timeout)
+        nonlocal inflight_probe
+        if cached_ready is not None and time.monotonic() < cached_expires_at:
+            is_ready = cached_ready
+        else:
+            if inflight_probe is None or inflight_probe.done():
+                inflight_probe = asyncio.create_task(_run_probe())
+                inflight_probe.add_done_callback(_consume_task_exception)
+            is_ready = await asyncio.shield(inflight_probe)
         if not is_ready:
             return JSONResponse({"status": "starting"}, status_code=503)
         return JSONResponse({"status": "ok"}, status_code=200)
