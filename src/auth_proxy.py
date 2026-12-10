@@ -11,6 +11,7 @@ import logging
 import math
 import os
 import re
+import time
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from typing import Any
@@ -29,6 +30,11 @@ AGENT_NAME_RE = re.compile(r"^[a-zA-Z0-9._-]{1,64}$")
 MIN_TOKEN_LENGTH = 32
 DEFAULT_UPSTREAM_URL = "http://127.0.0.1:9557"
 DEFAULT_HEALTH_CHECK_TIMEOUT = 2.0
+DEFAULT_HEALTH_CACHE_TTL = 1.0
+DEFAULT_UPSTREAM_CONNECT_TIMEOUT = 10.0
+DEFAULT_UPSTREAM_WRITE_TIMEOUT = 10.0
+DEFAULT_UPSTREAM_POOL_TIMEOUT = 5.0
+DEFAULT_MAX_REQUEST_BODY_BYTES = 1_048_576
 
 HOP_BY_HOP_HEADERS = frozenset(
     {
@@ -152,6 +158,47 @@ def load_upstream_config(
     return base_url, parsed.hostname, port, timeout
 
 
+def load_health_cache_ttl(health_cache_ttl: float | None = None) -> float:
+    """Validate and return the health check readiness cache TTL in seconds."""
+    if health_cache_ttl is None:
+        raw_ttl = os.environ.get("HEALTH_CACHE_TTL", str(DEFAULT_HEALTH_CACHE_TTL))
+        try:
+            ttl = float(raw_ttl)
+        except ValueError:
+            raise RuntimeError("HEALTH_CACHE_TTL must be a non-negative finite number.") from None
+    else:
+        ttl = float(health_cache_ttl)
+
+    if not math.isfinite(ttl) or ttl < 0:
+        raise RuntimeError("HEALTH_CACHE_TTL must be a non-negative finite number.")
+
+    return ttl
+
+
+def load_max_request_body_bytes(max_request_body_bytes: int | None = None) -> int:
+    """Parse and validate MAX_REQUEST_BODY_BYTES as a positive integer."""
+    if max_request_body_bytes is None:
+        raw_value = os.environ.get("MAX_REQUEST_BODY_BYTES")
+        if raw_value is None:
+            return DEFAULT_MAX_REQUEST_BODY_BYTES
+        stripped = raw_value.strip()
+        if not stripped:
+            raise RuntimeError("MAX_REQUEST_BODY_BYTES must be a positive integer.")
+        try:
+            limit = int(stripped)
+        except ValueError:
+            raise RuntimeError("MAX_REQUEST_BODY_BYTES must be a positive integer.") from None
+    else:
+        if isinstance(max_request_body_bytes, bool) or not isinstance(max_request_body_bytes, int):
+            raise RuntimeError("MAX_REQUEST_BODY_BYTES must be a positive integer.")
+        limit = max_request_body_bytes
+
+    if limit <= 0:
+        raise RuntimeError("MAX_REQUEST_BODY_BYTES must be a positive integer.")
+
+    return limit
+
+
 def authenticate_request(
     request: Request,
     token_entries: tuple[tuple[str, bytes], ...],
@@ -241,10 +288,18 @@ class _ClosingStreamingResponse(StreamingResponse):
             await self._upstream_resp.aclose()
 
 
+def _consume_task_exception(task: asyncio.Task[bool]) -> None:
+    """Retrieve task exception if all shielded callers disconnected before failure."""
+    if not task.cancelled():
+        task.exception()
+
+
 def create_app(
     bearer_tokens: Mapping[str, str] | None = None,
     upstream_url: str | None = None,
     health_check_timeout: float | None = None,
+    health_cache_ttl: float | None = None,
+    max_request_body_bytes: int | None = None,
 ) -> Starlette:
     """Create and validate the fail-closed Starlette streaming proxy application."""
     token_entries = (
@@ -256,15 +311,52 @@ def create_app(
         upstream_url=upstream_url,
         health_check_timeout=health_check_timeout,
     )
+    cache_ttl = load_health_cache_ttl(health_cache_ttl=health_cache_ttl)
+    max_body_bytes = load_max_request_body_bytes(max_request_body_bytes)
+
+    cached_ready: bool | None = None
+    cached_expires_at = 0.0
+    inflight_probe: asyncio.Task[bool] | None = None
+
+    async def _run_probe() -> bool:
+        nonlocal cached_ready, cached_expires_at, inflight_probe
+        try:
+            is_ready = await check_upstream_tcp(upstream_host, upstream_port, check_timeout)
+            if cache_ttl > 0:
+                cached_ready = is_ready
+                cached_expires_at = time.monotonic() + cache_ttl
+            return is_ready
+        finally:
+            if inflight_probe is asyncio.current_task():
+                inflight_probe = None
 
     @asynccontextmanager
     async def lifespan(starlette_app: Starlette) -> AsyncIterator[None]:
-        async with httpx.AsyncClient(base_url=base_url, timeout=None) as client:
+        upstream_timeout = httpx.Timeout(
+            connect=DEFAULT_UPSTREAM_CONNECT_TIMEOUT,
+            write=DEFAULT_UPSTREAM_WRITE_TIMEOUT,
+            pool=DEFAULT_UPSTREAM_POOL_TIMEOUT,
+            read=None,
+        )
+        async with httpx.AsyncClient(base_url=base_url, timeout=upstream_timeout) as client:
             starlette_app.state.http_client = client
-            yield
+            try:
+                yield
+            finally:
+                if inflight_probe is not None and not inflight_probe.done():
+                    inflight_probe.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await inflight_probe
 
     async def health(_: Request) -> JSONResponse:
-        is_ready = await check_upstream_tcp(upstream_host, upstream_port, check_timeout)
+        nonlocal inflight_probe
+        if cached_ready is not None and time.monotonic() < cached_expires_at:
+            is_ready = cached_ready
+        else:
+            if inflight_probe is None or inflight_probe.done():
+                inflight_probe = asyncio.create_task(_run_probe())
+                inflight_probe.add_done_callback(_consume_task_exception)
+            is_ready = await asyncio.shield(inflight_probe)
         if not is_ready:
             return JSONResponse({"status": "starting"}, status_code=503)
         return JSONResponse({"status": "ok"}, status_code=200)
@@ -290,12 +382,37 @@ def create_app(
             )
             return JSONResponse({"error": "Forbidden"}, status_code=403)
 
+        def _payload_too_large() -> JSONResponse:
+            audit_logger.warning(
+                "mcp_request agent=%s method=%s path=%s status=413",
+                agent_name,
+                request.method,
+                request.url.path,
+            )
+            return JSONResponse({"error": "Payload Too Large"}, status_code=413)
+
+        for raw_cl in request.headers.getlist("content-length"):
+            try:
+                content_length = int(raw_cl.strip())
+            except ValueError:
+                continue
+            if content_length > max_body_bytes:
+                return _payload_too_large()
+
+        body_chunks: list[bytes] = []
+        total_bytes = 0
+        async for chunk in request.stream():
+            total_bytes += len(chunk)
+            if total_bytes > max_body_bytes:
+                return _payload_too_large()
+            body_chunks.append(chunk)
+        body = b"".join(body_chunks)
+
         client: httpx.AsyncClient = request.app.state.http_client
         target = request.url.path
         if request.url.query:
             target = f"{target}?{request.url.query}"
 
-        body = await request.body()
         req_headers = _filter_request_headers(request.headers)
         upstream_req = client.build_request(
             method=request.method,
@@ -306,6 +423,17 @@ def create_app(
 
         try:
             upstream_resp = await client.send(upstream_req, stream=True)
+        except httpx.PoolTimeout:
+            audit_logger.warning(
+                "mcp_request agent=%s method=%s path=%s status=503 reason=pool_timeout",
+                agent_name,
+                request.method,
+                request.url.path,
+            )
+            return JSONResponse(
+                {"error": "Upstream connection pool exhausted"},
+                status_code=503,
+            )
         except httpx.RequestError:
             audit_logger.warning(
                 "mcp_request agent=%s method=%s path=%s status=502",
@@ -362,10 +490,16 @@ def _create_default_app() -> Starlette:
         @asynccontextmanager
         async def _fail_closed_lifespan(_: Starlette) -> AsyncIterator[None]:
             load_bearer_tokens()
+            load_upstream_config()
+            load_health_cache_ttl()
+            load_max_request_body_bytes()
             yield
 
         async def _fail_closed_endpoint(_: Request) -> Response:
             load_bearer_tokens()
+            load_upstream_config()
+            load_health_cache_ttl()
+            load_max_request_body_bytes()
             raise RuntimeError("Proxy misconfigured.")
 
         return Starlette(
